@@ -13,6 +13,7 @@ let beneficiary;
 let control;
 let feeCollector;
 let accounts;
+let spentByBeneficiary = new BigNumber(0);
 
 contract("dat / csvTests", () => {
   before(async () => {
@@ -22,16 +23,41 @@ contract("dat / csvTests", () => {
     feeCollector = accounts[2];
   });
 
-  it("buy_sell_no-pre-mint", async () => {
+  it("TS 1", async () => {
     await testSheet("buy_sell_no-pre-mint");
   });
 
-  it("buy_sell_1000-premint", async () => {
-    await testSheet("buy_sell_1000-premint");
+  it("TS 2", async () => {
+    await testSheet("buy_sell-premint");
+  });
+
+  it.skip("TS 3", async () => {
+    await testSheet("buy_sell_large_numbers");
+  });
+
+  it.skip("TS 4", async () => {
+    await testSheet("buy_close_sell_nopremint");
+  });
+
+  it.skip("TS 5", async () => {
+    await testSheet("buy_close_sell_premint");
+  });
+
+  it.skip("TS 6", async () => {
+    await testSheet("buy_pay_close-no-premint");
+  });
+
+  it("TS 7", async () => {
+    await testSheet("buy_sell_xfer_pay_close-nopremint");
+  });
+
+  it("TS 8", async () => {
+    await testSheet("buy_sell_xfer_pay_close-premint");
   });
 });
 
 async function testSheet(sheetName) {
+  console.log(`STARTING NEW SHEET TEST: '${sheetName}'`);
   const configJson = Papa.parse(
     fs.readFileSync(
       `${__dirname}/test-data/${sheetName} Configuration.csv`,
@@ -45,27 +71,30 @@ async function testSheet(sheetName) {
   const investmentReserve = parsePercent(configJson.investment_reserve);
   const revenueCommitement = parsePercent(configJson.revenue_commitment);
   const fee = parsePercent(configJson.fee);
-  [dat, fse] = await deployDat({
-    buySlopeNum: new BigNumber(buySlope[0]).toFixed(),
-    buySlopeDen: new BigNumber(buySlope[1]).shiftedBy(18).toFixed(), // TODO is this right?
-    investmentReserveNum: new BigNumber(investmentReserve[0]).toFixed(),
-    investmentReserveDen: new BigNumber(investmentReserve[1]).toFixed(),
-    revenueCommitementNum: new BigNumber(revenueCommitement[0]).toFixed(),
-    revenueCommitementDen: new BigNumber(revenueCommitement[1]).toFixed(),
-    initGoal: parseNumber(configJson.init_goal)
-      .shiftedBy(18)
-      .toFixed(),
-    initReserve: parseNumber(configJson.init_reserve)
-      .shiftedBy(18)
-      .toFixed(),
-    currency: dai.address
-  });
+  [dat, fse] = await deployDat(
+    {
+      beneficiary,
+      buySlopeNum: new BigNumber(buySlope[0]).toFixed(),
+      buySlopeDen: new BigNumber(buySlope[1]).shiftedBy(18).toFixed(), // TODO is this right?
+      investmentReserveNum: new BigNumber(investmentReserve[0]).toFixed(),
+      investmentReserveDen: new BigNumber(investmentReserve[1]).toFixed(),
+      revenueCommitementNum: new BigNumber(revenueCommitement[0]).toFixed(),
+      revenueCommitementDen: new BigNumber(revenueCommitement[1]).toFixed(),
+      initGoal: parseNumber(configJson.init_goal)
+        .shiftedBy(18)
+        .toFixed(),
+      initReserve: parseNumber(configJson.init_reserve)
+        .shiftedBy(18)
+        .toFixed(),
+      currency: dai.address
+    },
+    control
+  );
   await updateDatConfig(
     dat,
     fse,
     {
       feeCollector,
-      control,
       feeNum: new BigNumber(fee[0]).toFixed(),
       feeDen: new BigNumber(fee[1]).toFixed()
     },
@@ -88,12 +117,14 @@ async function testSheet(sheetName) {
   }
   for (let i = 0; i < sheetJson.length; i++) {
     const row = sheetJson[i];
-    //console.log(row);
+    console.log(row);
     const account = accounts[parseInt(row.AccId)];
 
     const fseBalance = new BigNumber(await fse.balanceOf(account));
 
     let quantity;
+    let targetAddress;
+    let isDai;
     if (row.Action === "buy") {
       quantity = parseNumber(row.BuyQty).shiftedBy(18);
       console.log(
@@ -103,11 +134,35 @@ async function testSheet(sheetName) {
       );
     } else if (row.Action === "sell") {
       quantity = parseNumber(row.SellQty).shiftedBy(18);
-      if (quantity.plus(new BigNumber(1).shiftedBy(18)).gt(fseBalance)) {
+      if (
+        quantity.eq(0) ||
+        quantity.plus(new BigNumber(1).shiftedBy(18)).gt(fseBalance)
+      ) {
         quantity = fseBalance;
+        if (quantity.eq(0)) {
+          continue; // nothing to sell
+        }
       }
       console.log(
         `Row ${i}: #${row.AccId} sell ${quantity.shiftedBy(-18).toFormat()} FSE`
+      );
+    } else if (row.Action === "close") {
+      console.log(`Row ${i}: #${row.AccId} close`);
+    } else if (row.Action === "pay") {
+      quantity = parseNumber(row.BuyQty).shiftedBy(18);
+      console.log(
+        `Row ${i}: #${row.AccId} pay $${quantity.shiftedBy(-18).toFormat()}`
+      );
+    } else if (row.Action === "xfer") {
+      if (row.BuyQty) {
+        isDai = true;
+      }
+      quantity = parseNumber(isDai ? row.BuyQty : row.SellQty).shiftedBy(18);
+      targetAddress = accounts[parseInt(row.xferTargetAcc)];
+      console.log(
+        `Row ${i}: #${row.AccId} transfer $${quantity
+          .shiftedBy(-18)
+          .toFormat()} to #${parseInt(row.xferTargetAcc)}`
       );
     } else {
       throw new Error(`Missing action ${row.Action}`);
@@ -116,15 +171,13 @@ async function testSheet(sheetName) {
     await logState("Before:", account);
     // pre-conditions
     await assertBalance(fse, account, row.PreviousFSEBal);
-    await assertBalance(
-      dai,
-      account,
-      row.PreviousDAIBal,
-      row.TotalDAISentToBeneficiary
-    );
+    await assertBalance(dai, account, row.PreviousDAIBal);
 
     // action
     if (row.Action === "buy") {
+      if (account == beneficiary) {
+        spentByBeneficiary = spentByBeneficiary.plus(quantity);
+      }
       await dat.buy(
         account,
         quantity.toFixed(),
@@ -141,6 +194,24 @@ async function testSheet(sheetName) {
           from: account
         }
       );
+    } else if (row.Action === "pay") {
+      await dat.pay(quantity.toFixed(), { from: account });
+    } else if (row.Action === "close") {
+      const daiBalance = new BigNumber(await dai.balanceOf(account));
+      await dat.close({ from: account });
+      const daiBalanceAfter = new BigNumber(await dai.balanceOf(account));
+      const exitFee = daiBalance.minus(daiBalanceAfter);
+      spentByBeneficiary = spentByBeneficiary.plus(exitFee);
+    } else if (row.Action === "xfer") {
+      if (isDai) {
+        await dai.transfer(targetAddress, quantity.toFixed(), {
+          from: account
+        });
+      } else {
+        await fse.transfer(targetAddress, quantity.toFixed(), {
+          from: account
+        });
+      }
     } else {
       throw new Error(`Missing action ${row.Action}`);
     }
@@ -149,14 +220,15 @@ async function testSheet(sheetName) {
 
     // post-conditions
     await assertBalance(fse, account, row.FSEBalanceOfAcct);
-    await assertBalance(
-      dai,
-      account,
-      row.DAIBalanceOfAcct,
-      row.TotalDAISentToBeneficiary
+    await assertBalance(dai, account, row.DAIBalanceOfAcct);
+    // assertAlmostEqual(
+    //   new BigNumber(await dai.balanceOf(beneficiary)).plus(spentByBeneficiary),
+    //   parseNumber(row.TotalDAISentToBeneficiary).shiftedBy(18)
+    // );
+    assertAlmostEqual(
+      new BigNumber(await dai.balanceOf(feeCollector)),
+      parseNumber(row.TotalDAISentToFeeCollector).shiftedBy(18)
     );
-    // TODO assert total to beneficiary
-    // TODO assert total to feeCollector
     assertAlmostEqual(
       new BigNumber(await fse.totalSupply()),
       parseNumber(row.FSETotalSupply).shiftedBy(18)
@@ -169,7 +241,7 @@ async function testSheet(sheetName) {
       new BigNumber(await dat.buybackReserve()),
       parseNumber(row.DAIBuybackReserve).shiftedBy(18)
     );
-    assert.equal(await dat.state(), parseState(row.State));
+    assert.equal((await dat.state()).toString(), parseState(row.State));
 
     // TotalDAISentToBeneficiary
     // TotalDAISentToFeeCollector
@@ -225,7 +297,12 @@ async function logState(prefix, account) {
 \t\tReserve: $${buybackReserve.shiftedBy(-18).toFormat()} DAI
 \t\tBeneficiary: $${beneficiaryDaiBalance
     .shiftedBy(-18)
-    .toFormat()} DAI and ${beneficiaryFseBalance.shiftedBy(-18).toFormat()} FSE
+    .toFormat()} DAI ($${beneficiaryDaiBalance
+    .plus(spentByBeneficiary)
+    .shiftedBy(-18)
+    .toFormat()} total sent) and ${beneficiaryFseBalance
+    .shiftedBy(-18)
+    .toFormat()} FSE
 \t\tFee Collector: $${feeCollectorDaiBalance
     .shiftedBy(-18)
     .toFormat()} DAI and ${feeCollectorFseBalance
@@ -247,6 +324,7 @@ function parseState(state) {
 }
 
 function parseNumber(numberString) {
+  if (!numberString) return new BigNumber(0);
   return new BigNumber(
     numberString
       .replace("$", "")
@@ -267,16 +345,15 @@ function parsePercent(percentString) {
 }
 
 function assertAlmostEqual(a, b) {
-  if (
-    new BigNumber(a)
-      .div(100000000000000000) // Rounding errors
-      .dp(0)
-      .toFixed() ==
-    new BigNumber(b)
-      .div(100000000000000000) // Rounding errors
-      .dp(0)
-      .toFixed()
-  )
+  const aStr = new BigNumber(a)
+    .div(100000000000000000) // Rounding errors
+    .dp(0)
+    .toFixed();
+  const bStr = new BigNumber(b)
+    .div(100000000000000000) // Rounding errors
+    .dp(0)
+    .toFixed();
+  if ((aStr != "0" && aStr == bStr) || (aStr == "0" && bStr == "0"))
     return true;
 
   if (
@@ -288,21 +365,15 @@ function assertAlmostEqual(a, b) {
   )
     return true;
 
-  throw new Error(`Values not equal ${a} vs ${b}`);
+  throw new Error(
+    `Values not equal ${new BigNumber(a)
+      .shiftedBy(-18)
+      .toFormat()} vs ${new BigNumber(b).shiftedBy(-18).toFormat()}`
+  );
 }
 
-async function assertBalance(
-  token,
-  account,
-  expectedBalance,
-  beneficiaryBonus
-) {
+async function assertBalance(token, account, expectedBalance) {
   expectedBalance = parseNumber(expectedBalance);
-  if (account == beneficiary) {
-    expectedBalance = expectedBalance.plus(
-      parseNumber(beneficiaryBonus || "0")
-    );
-  }
   expectedBalance = expectedBalance.shiftedBy(18);
   const balance = new BigNumber(await token.balanceOf(account));
   assertAlmostEqual(balance, expectedBalance);
@@ -319,6 +390,10 @@ async function setBalanceAndApprove(accountId, targetBalance) {
   await dai.mint(account, targetBalance.shiftedBy(18).toFixed());
   const balance = new BigNumber(await dai.balanceOf(account)).shiftedBy(-18);
   assert.equal(balance.toFixed(), targetBalance.toFixed());
+
+  if (account == beneficiary) {
+    spentByBeneficiary = targetBalance.shiftedBy(18).times(-1);
+  }
 
   // TODO for ETH support (but need to deal with gas costs as well - maybe detect and refund gas for simplicity?)
   // Also instead of burning it send it to a bank account and use an after block to reset balances
