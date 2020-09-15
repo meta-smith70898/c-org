@@ -1,5 +1,5 @@
 const { constants } = require("../../../helpers");
-const { reverts } = require("truffle-assertions");
+const { expectRevert } = require("@openzeppelin/test-helpers");
 
 /**
  * Requires `this.contract`
@@ -12,7 +12,7 @@ module.exports = function (investor) {
     });
 
     it("Burn fails", async function () {
-      await reverts(
+      await expectRevert(
         this.contract.burn("42", {
           from: investor,
         }),
